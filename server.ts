@@ -4,8 +4,10 @@
  * with SSE transport — no serverless timeouts.
  */
 import express from 'express';
+import { randomUUID } from 'crypto';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -223,8 +225,78 @@ function registerTools(server: Server) {
   });
 }
 
-// ── SSE transport ──
-const transports = new Map<string, SSEServerTransport>();
+// ── Streamable HTTP transport (claude.ai connects here) ──
+const streamableSessions = new Map<string, { transport: StreamableHTTPServerTransport; server: Server }>();
+
+function createStreamableSession(): { transport: StreamableHTTPServerTransport; server: Server } {
+  const transport = new StreamableHTTPServerTransport({
+    sessionIdGenerator: () => randomUUID(),
+  });
+
+  const server = new Server(
+    { name: 'bbr-content-bridge', version: '1.0.0' },
+    { capabilities: { tools: {} } }
+  );
+  registerTools(server);
+
+  server.connect(transport);
+
+  const sessionId = transport.sessionId;
+  if (sessionId) {
+    streamableSessions.set(sessionId, { transport, server });
+    console.log(`Streamable HTTP session created: ${sessionId}`);
+  }
+
+  transport.onclose = () => {
+    if (sessionId) {
+      streamableSessions.delete(sessionId);
+      console.log(`Streamable HTTP session closed: ${sessionId}`);
+    }
+  };
+
+  return { transport, server };
+}
+
+// Handle all MCP requests at root path (POST, GET, DELETE)
+app.post('/mcp', async (req, res) => {
+  const sessionId = req.headers['mcp-session-id'] as string | undefined;
+  let session: { transport: StreamableHTTPServerTransport; server: Server };
+
+  if (sessionId && streamableSessions.has(sessionId)) {
+    session = streamableSessions.get(sessionId)!;
+  } else if (!sessionId) {
+    // New session — initialize
+    session = createStreamableSession();
+  } else {
+    res.status(404).json({ error: 'Session not found' });
+    return;
+  }
+
+  await session.transport.handleRequest(req, res, req.body);
+});
+
+app.get('/mcp', async (req, res) => {
+  const sessionId = req.headers['mcp-session-id'] as string | undefined;
+  if (!sessionId || !streamableSessions.has(sessionId)) {
+    res.status(400).json({ error: 'Session ID required for GET (SSE listen)' });
+    return;
+  }
+  const session = streamableSessions.get(sessionId)!;
+  await session.transport.handleRequest(req, res);
+});
+
+app.delete('/mcp', async (req, res) => {
+  const sessionId = req.headers['mcp-session-id'] as string | undefined;
+  if (!sessionId || !streamableSessions.has(sessionId)) {
+    res.status(404).json({ error: 'Session not found' });
+    return;
+  }
+  const session = streamableSessions.get(sessionId)!;
+  await session.transport.handleRequest(req, res);
+});
+
+// ── Legacy SSE transport (backward compatibility) ──
+const sseTransports = new Map<string, SSEServerTransport>();
 
 app.get('/sse', async (_req, res) => {
   console.log('SSE client connected');
@@ -235,7 +307,7 @@ app.get('/sse', async (_req, res) => {
 
   const transport = new SSEServerTransport('/messages', res);
   const sessionId = transport.sessionId;
-  transports.set(sessionId, transport);
+  sseTransports.set(sessionId, transport);
 
   const server = new Server(
     { name: 'bbr-content-bridge', version: '1.0.0' },
@@ -245,7 +317,7 @@ app.get('/sse', async (_req, res) => {
 
   res.on('close', () => {
     console.log(`SSE client disconnected: ${sessionId}`);
-    transports.delete(sessionId);
+    sseTransports.delete(sessionId);
   });
 
   await server.connect(transport);
@@ -253,7 +325,7 @@ app.get('/sse', async (_req, res) => {
 
 app.post('/messages', async (req, res) => {
   const sessionId = req.query.sessionId as string;
-  const transport = transports.get(sessionId);
+  const transport = sseTransports.get(sessionId);
   if (!transport) {
     res.status(404).json({ error: 'Session not found' });
     return;
@@ -263,6 +335,7 @@ app.post('/messages', async (req, res) => {
 
 app.listen(port, '0.0.0.0', () => {
   console.log(`BBR Content Bridge MCP server running on port ${port}`);
-  console.log(`SSE endpoint: /sse`);
+  console.log(`Streamable HTTP: /mcp (for claude.ai)`);
+  console.log(`Legacy SSE: /sse`);
   console.log(`Health: /health`);
 });
