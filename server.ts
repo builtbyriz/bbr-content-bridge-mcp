@@ -226,11 +226,14 @@ function registerTools(server: Server) {
 }
 
 // ── Streamable HTTP transport (claude.ai connects here) ──
-const streamableSessions = new Map<string, { transport: StreamableHTTPServerTransport; server: Server }>();
+// Stateless mode: each request creates a fresh transport.
+// This avoids session management issues where sessions get destroyed
+// between requests. Since our tools are pure DB operations with no
+// in-memory state, stateless works perfectly.
 
-function createStreamableSession(): { transport: StreamableHTTPServerTransport; server: Server } {
+app.post('/mcp', async (req, res) => {
   const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: () => randomUUID(),
+    sessionIdGenerator: undefined, // stateless mode
   });
 
   const server = new Server(
@@ -239,60 +242,17 @@ function createStreamableSession(): { transport: StreamableHTTPServerTransport; 
   );
   registerTools(server);
 
-  server.connect(transport);
+  await server.connect(transport);
 
-  const sessionId = transport.sessionId;
-  if (sessionId) {
-    streamableSessions.set(sessionId, { transport, server });
-    console.log(`Streamable HTTP session created: ${sessionId}`);
-  }
-
-  transport.onclose = () => {
-    if (sessionId) {
-      streamableSessions.delete(sessionId);
-      console.log(`Streamable HTTP session closed: ${sessionId}`);
-    }
-  };
-
-  return { transport, server };
-}
-
-// Handle all MCP requests at root path (POST, GET, DELETE)
-app.post('/mcp', async (req, res) => {
-  const sessionId = req.headers['mcp-session-id'] as string | undefined;
-  let session: { transport: StreamableHTTPServerTransport; server: Server };
-
-  if (sessionId && streamableSessions.has(sessionId)) {
-    session = streamableSessions.get(sessionId)!;
-  } else if (!sessionId) {
-    // New session — initialize
-    session = createStreamableSession();
-  } else {
-    res.status(404).json({ error: 'Session not found' });
-    return;
-  }
-
-  await session.transport.handleRequest(req, res, req.body);
+  await transport.handleRequest(req, res, req.body);
 });
 
-app.get('/mcp', async (req, res) => {
-  const sessionId = req.headers['mcp-session-id'] as string | undefined;
-  if (!sessionId || !streamableSessions.has(sessionId)) {
-    res.status(400).json({ error: 'Session ID required for GET (SSE listen)' });
-    return;
-  }
-  const session = streamableSessions.get(sessionId)!;
-  await session.transport.handleRequest(req, res);
+app.get('/mcp', async (_req, res) => {
+  res.writeHead(405).end(JSON.stringify({ error: 'GET not supported in stateless mode. Use POST.' }));
 });
 
-app.delete('/mcp', async (req, res) => {
-  const sessionId = req.headers['mcp-session-id'] as string | undefined;
-  if (!sessionId || !streamableSessions.has(sessionId)) {
-    res.status(404).json({ error: 'Session not found' });
-    return;
-  }
-  const session = streamableSessions.get(sessionId)!;
-  await session.transport.handleRequest(req, res);
+app.delete('/mcp', async (_req, res) => {
+  res.writeHead(405).end(JSON.stringify({ error: 'DELETE not supported in stateless mode.' }));
 });
 
 // ── Legacy SSE transport (backward compatibility) ──
